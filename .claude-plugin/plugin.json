@@ -1,0 +1,25 @@
+{
+  "$schema": "https://anthropic.com/claude-code/plugin.schema.json",
+  "name": "fastapi-kit",
+  "version": "0.1.0",
+  "description": "FastAPI 分层架构脚手架与模块开发 Skill 套件：一键生成 core/infra/utils/middlewares/modules 分层项目，按规范新增业务模块（五件套 + 分页 + 鉴权 + SSE 流式 + 后台任务 + MinIO 上传 + 版本管理）",
+  "author": {
+    "name": "gsc"
+  },
+  "license": "MIT",
+  "repository": "https://github.com/gscstart/fastapi-kit",
+  "homepage": "https://github.com/gscstart/fastapi-kit",
+  "keywords": [
+    "fastapi",
+    "scaffold",
+    "sqlalchemy",
+    "alembic",
+    "async",
+    "分层架构",
+    "脚手架"
+  ],
+  "skills": [
+    "./skills/fastapi-scaffold",
+    "./skills/fastapi-module"
+  ]
+}

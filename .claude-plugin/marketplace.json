@@ -1,0 +1,29 @@
+{
+  "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
+  "name": "fastapi-kit",
+  "description": "FastAPI 分层架构脚手架 + 模块开发 Skill 套件",
+  "owner": {
+    "name": "gsc"
+  },
+  "version": "0.1.0",
+  "plugins": [
+    {
+      "name": "fastapi-kit",
+      "description": "FastAPI 分层架构脚手架与模块开发：一键建项目 + 按规范加模块（五件套 + 分页 + 鉴权 + SSE 流式 + 后台任务 + MinIO 上传 + 版本管理）",
+      "version": "0.1.0",
+      "author": {
+        "name": "gsc"
+      },
+      "source": "./",
+      "category": "workflow",
+      "homepage": "https://github.com/gscstart/fastapi-kit",
+      "tags": [
+        "fastapi",
+        "scaffold",
+        "sqlalchemy",
+        "alembic",
+        "async"
+      ]
+    }
+  ]
+}
