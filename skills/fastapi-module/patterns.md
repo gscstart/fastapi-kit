@@ -684,3 +684,253 @@ stmt = (
 - `back_populates` 双向配对，父子表用同一字符串
 - 默认用 `lazy="selectin"` 防 N+1；关联数据大、不常用时用 `noload` + 按需 `selectinload`
 - 循环导入：relationship 引用别模块的 Model 时，在 model.py **底部** import
+
+---
+
+## 模式 9：MQTT 消费（海量设备数据上报）
+
+适用于 IoT 场景：海量设备通过 MQTT 上报数据，服务端常驻消费、做业务处理。
+基于 **aiomqtt**（paho-mqtt 的 asyncio 适配层，事实标准）。
+
+> **选型说明**：aiomqtt 底层仍是 paho-mqtt 线程 + 队列桥接，非纯协程实现；但 API 优雅（`async with Client` + `async for messages`）、生态成熟、久经考验。海量上报场景瓶颈在 broker/DB/业务处理，不在客户端库，不必纠结"纯协程"。依赖：`pip install aiomqtt`。
+
+### 架构：Queue + worker 池（生产必备背压）
+
+```
+broker ──消息──> [消费者协程] ──put──> asyncio.Queue(maxsize=N) ──get──> [M 个 worker 协程]
+                                                                            │
+                                                                            └─> 自管 DB session 处理业务
+```
+
+- **消费者协程**：只负责 `async for msg in client.messages` + `queue.put(msg)`，绝不碰业务、绝不阻塞
+- **worker 池**：固定 M 个协程取队列处理，M 按 CPU/IO 权衡（默认 10）
+- **背压**：`Queue(maxsize=N)`，broker 推太快时 `put` 自然阻塞，形成天然背压，防止协程无限堆积爆内存
+
+> ⚠️ **不要**用 `asyncio.create_task(process(msg))` 无脑起协程——海量场景下无并发上限、无背压，必炸。
+
+### 文件布局
+
+MQTT 是基础设施，放 `infra/`（和 redis/minio 平级），不进 `modules/`（modules 只放业务五件套）：
+
+```
+src/
+├── infra/
+│   ├── mqtt_client.py        # 连接管理（类似 minio_client）
+│   └── mqtt_consumer.py      # 消费编排：队列 + worker 池 + 自动重连
+├── modules/device/           # 业务模块（device 举例）
+│   └── handlers.py           # 各 topic 的业务处理函数
+└── main.py                   # lifespan 启动/停止消费者
+```
+
+### config.py 加 MQTT 配置
+
+```python
+# src/core/config.py 的 Settings 类里加
+MQTT_HOST: str = "127.0.0.1"
+MQTT_PORT: int = 1883
+MQTT_CLIENT_ID: str = "myapp-consumer"
+MQTT_USERNAME: str | None = None
+MQTT_PASSWORD: str | None = None
+MQTT_QOS: int = 1
+MQTT_KEEPALIVE: int = 60
+```
+
+`.env.example` 同步加这几项。
+
+### infra/mqtt_client.py —— 连接管理
+
+```python
+from aiomqtt import Client
+from src.core.config import get_settings
+
+settings = get_settings()
+
+
+def get_mqtt_client() -> Client:
+    """构造 MQTT 客户端（未连接）。用 async with 使用。"""
+    return Client(
+        hostname=settings.MQTT_HOST,
+        port=settings.MQTT_PORT,
+        identifier=settings.MQTT_CLIENT_ID,
+        username=settings.MQTT_USERNAME,
+        password=settings.MQTT_PASSWORD,
+        keepalive=settings.MQTT_KEEPALIVE,
+    )
+```
+
+### infra/mqtt_consumer.py —— 消费编排（队列 + worker + 重连）
+
+```python
+import asyncio
+import logging
+from aiomqtt import Client, MqttError
+from src.core.config import get_settings
+from src.infra.database import AsyncSessionLocal
+
+logger = logging.getLogger(__name__)
+
+# 并发参数
+QUEUE_MAXSIZE = 1000      # 背压上限：超过则 put 阻塞
+WORKER_COUNT = 10         # worker 协程数
+RECONNECT_INTERVAL = 5    # 断线重连间隔（秒）
+
+# 订阅配置：topic -> QoS（可多 topic）
+SUBSCRIPTIONS = {
+    "device/+/hardware_info": 1,
+    "device/+/alarm": 1,
+}
+
+
+async def run_mqtt_consumer():
+    """MQTT 消费者主入口：lifespan 启动时 create_task 调用。
+    含自动重连：broker 断开后按间隔重试，永不退出（除非被 cancel）。
+    """
+    while True:
+        try:
+            await _consume_once()
+        except MqttError as e:
+            logger.warning(f"MQTT 连接断开: {e}，{RECONNECT_INTERVAL}s 后重连")
+        except asyncio.CancelledError:
+            logger.info("MQTT 消费者收到停止信号，退出")
+            raise                      # 必须 re-raise，配合 lifespan 优雅关闭
+        except Exception as e:
+            logger.exception(f"MQTT 消费异常: {e}")
+        await asyncio.sleep(RECONNECT_INTERVAL)
+
+
+async def _consume_once():
+    """一次完整的连接-订阅-消费周期。断线则抛 MqttError 由上层重连。"""
+    settings = get_settings()
+    queue: asyncio.Queue = asyncio.Queue(maxsize=QUEUE_MAXSIZE)
+
+    async with Client(
+        hostname=settings.MQTT_HOST,
+        port=settings.MQTT_PORT,
+        identifier=settings.MQTT_CLIENT_ID,
+        username=settings.MQTT_USERNAME,
+        password=settings.MQTT_PASSWORD,
+        keepalive=settings.MQTT_KEEPALIVE,
+    ) as client:
+        # 订阅
+        for topic, qos in SUBSCRIPTIONS.items():
+            await client.subscribe(topic, qos=qos)
+        logger.info(f"MQTT 已订阅: {list(SUBSCRIPTIONS.keys())}")
+
+        # 启动 worker 池
+        workers = [asyncio.create_task(_worker(queue, i)) for i in range(WORKER_COUNT)]
+
+        try:
+            # 消费者只负责收消息塞队列，不碰业务
+            async for message in client.messages:
+                await queue.put(message)        # 队列满时阻塞，形成背压
+        finally:
+            # 连接断开/退出前，停掉 worker
+            for w in workers:
+                w.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def _worker(queue: asyncio.Queue, worker_id: int):
+    """worker 协程：从队列取消息，自管 DB session 处理业务。
+    单条失败不影响其他；被 cancel 时优雅退出。
+    """
+    # 延迟导入避免循环依赖
+    from src.modules.device.handlers import dispatch
+    while True:
+        message = await queue.get()
+        try:
+            async with AsyncSessionLocal() as db:     # 无请求上下文，自管 session
+                try:
+                    await dispatch(db, message)
+                    await db.commit()
+                except Exception:
+                    await db.rollback()
+                    raise
+        except asyncio.CancelledError:
+            queue.task_done()
+            raise
+        except Exception as e:
+            logger.exception(f"[worker-{worker_id}] 处理失败 topic={message.topic}: {e}")
+        finally:
+            queue.task_done()
+```
+
+### modules/device/handlers.py —— 业务处理
+
+```python
+from aiomqtt import Message
+from sqlalchemy.ext.asyncio import AsyncSession
+from src.modules.device.model import DeviceReading   # 你的业务表
+
+
+async def dispatch(db: AsyncSession, message: Message):
+    """按 topic 分发到对应 handler"""
+    topic = str(message.topic)
+    payload = message.payload
+
+    if topic.endswith("/hardware_info"):
+        await handle_hardware_info(db, payload)
+    elif topic.endswith("/alarm"):
+        await handle_alarm(db, payload)
+    # else: 未知 topic，忽略或记日志
+
+
+async def handle_hardware_info(db: AsyncSession, payload):
+    """处理硬件信息上报：解析 -> 写库"""
+    import json
+    data = json.loads(payload.decode())
+    reading = DeviceReading(
+        device_id=data["device_id"],
+        cpu=data.get("cpu"),
+        mem=data.get("mem"),
+        temp=data.get("temp"),
+    )
+    db.add(reading)
+    # 不在此 commit，由 worker 统一 commit（保证事务边界清晰）
+
+
+async def handle_alarm(db: AsyncSession, payload):
+    """处理告警"""
+    # ... 业务逻辑
+    pass
+```
+
+### main.py —— lifespan 启动/停止
+
+```python
+import asyncio
+from contextlib import asynccontextmanager
+from fastapi import FastAPI
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    # ... 已有的 setup_logger / ensure_bucket_exists 等
+
+    # 启动 MQTT 消费者（后台常驻协程）
+    from src.infra.mqtt_consumer import run_mqtt_consumer
+    mqtt_task = asyncio.create_task(run_mqtt_consumer())
+
+    yield
+
+    # 优雅停止：cancel + 等待 worker 处理完手头消息
+    mqtt_task.cancel()
+    try:
+        await asyncio.wait_for(mqtt_task, timeout=5)
+    except asyncio.TimeoutError:
+        logger.warning("MQTT 消费者 5s 内未停止，强制结束")
+    except asyncio.CancelledError:
+        pass
+
+    await engine.dispose()
+```
+
+### 关键点
+
+1. **基础设施归位**：MQTT 连接/编排放 `infra/`，业务 handler 放业务模块；`modules/` 只放有 CRUD 五件套的业务实体
+2. **背压是生产刚需**：`Queue(maxsize)` + 固定 worker 池，绝不用无限制的 `create_task`
+3. **自管 DB session**：worker 无请求上下文，用 `AsyncSessionLocal()` 自管 + 手动 commit/rollback（同模式 4 后台任务）
+4. **自动重连**：`run_mqtt_consumer` 外层 while + `MqttError` 捕获，broker 断开按间隔重试，永不退出
+5. **优雅关闭**：`CancelledError` 必须 re-raise；lifespan cancel + `wait_for(timeout=5)` 让 worker 处理完手头消息
+6. **错误隔离**：worker 内单条消息 try/except，失败记日志不扩散，不影响其他消息
+7. **多 topic 路由**：`SUBSCRIPTIONS` dict 配置 topic→qos，handler 用 `dispatch` 按 topic 后缀分发
+8. **按需引入**：MQTT 不进 scaffold 默认 infra（默认只 database/redis/minio），需要时照本模式加 `infra/mqtt_client.py` + `infra/mqtt_consumer.py` + 业务 handler + lifespan 注册
